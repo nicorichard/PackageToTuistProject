@@ -42,6 +42,24 @@ struct PackageToTuistProject: AsyncParsableCommand {
     @Flag(name: .long, help: "Emit Tuist buildableFolders instead of sources/resources globs (opt-in; requires Tuist >= 4.195.3 — https://github.com/tuist/tuist/releases/tag/4.195.3)")
     var buildableFolders: Bool = false
 
+    @Option(name: .long, help: "xcconfig applied to every generated project's Debug and Release configurations. Relative paths resolve against the Tuist root (the directory containing Tuist.swift)")
+    var xcconfig: String? = nil
+
+    @Argument(parsing: .allUnrecognized, help: ArgumentHelp(
+        "Build settings applied to every generated project, written as KEY=VALUE",
+        discussion: "Example: EXCLUDED_ARCHS[sdk=iphonesimulator*]=x86_64",
+        valueName: "buildsetting=value"
+    ))
+    var buildSettingArguments: [String] = []
+
+    func validate() throws {
+        do {
+            _ = try BuildSetting.parse(buildSettingArguments)
+        } catch let error as BuildSetting.ParseError {
+            throw ValidationError(error.errorDescription ?? "\(error)")
+        }
+    }
+
     func run() async throws {
         let command = ConvertCommand(
             rootDirectory: rootDirectory,
@@ -53,7 +71,9 @@ struct PackageToTuistProject: AsyncParsableCommand {
             force: force,
             platformFilter: platform.isEmpty ? nil : Set(platform),
             strictDeps: strictDeps,
-            useBuildableFolders: buildableFolders
+            useBuildableFolders: buildableFolders,
+            xcconfigPath: xcconfig,
+            buildSettings: try BuildSetting.parse(buildSettingArguments)
         )
         try await command.execute()
     }

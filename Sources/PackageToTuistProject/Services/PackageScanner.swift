@@ -26,10 +26,14 @@ struct PackageScanner {
         "Pods",
     ]
 
-    init(rootDirectory: URL, verbose: Bool = false) {
+    init(rootDirectory: URL, verbose: Bool = false, generationStamp: String = "") {
         self.rootDirectory = rootDirectory
         self.verbose = verbose
-        self.loader = PackageDescriptionLoader(verbose: verbose, timeoutSeconds: 30)
+        self.loader = PackageDescriptionLoader(
+            verbose: verbose,
+            timeoutSeconds: 30,
+            generationStamp: generationStamp
+        )
     }
 
     /// Find all Package.swift files in the directory tree
@@ -92,11 +96,12 @@ struct PackageScanner {
     /// Also runs `swift package dump-package` to get swiftSettings and merges the results
     func loadPackageDescription(at packagePath: URL) async throws -> PackageDescription {
         // Try cache first
-        if let cached = loadCachedDescription(at: packagePath) {
+        if let cache = loader.loadCache(at: packagePath) {
+            loader.restampIfNeeded(cache, at: packagePath)
             if verbose {
                 print("Using cached description for: \(packagePath.deletingLastPathComponent().path)")
             }
-            return cached
+            return cache.packageDescription
         }
 
         // !!!: Running these in parallel causes SPM workspace lock contention since both

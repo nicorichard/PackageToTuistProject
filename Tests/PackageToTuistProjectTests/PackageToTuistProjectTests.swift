@@ -167,6 +167,22 @@ struct ConvertCommandTests {
         #expect(command.verbose == false)
         #expect(command.force == false)  // Default value
         #expect(command.useBuildableFolders == false)  // Default value
+        #expect(command.xcconfigPath == nil)  // Default value
+    }
+
+    @Test("initializes with xcconfig path")
+    func initializesWithXcconfigPath() {
+        let command = ConvertCommand(
+            rootDirectory: "/path/to/root",
+            bundleIdPrefix: "com.example",
+            productType: "staticFramework",
+            tuistDir: nil,
+            dryRun: false,
+            verbose: false,
+            xcconfigPath: "Config/Packages.xcconfig"
+        )
+
+        #expect(command.xcconfigPath == "Config/Packages.xcconfig")
     }
 
     @Test("initializes with custom tuist directory")
@@ -2100,9 +2116,11 @@ struct ProjectWriterBuildableFoldersTests {
         let output = writer.generate(project: project)
 
         #expect(output.contains("""
-            settings: .settings(base: [
-                "EXCLUDED_SOURCE_FILE_NAMES": ".*"
-            ]),
+            settings: .settings(
+                base: [
+                    "EXCLUDED_SOURCE_FILE_NAMES": ".*"
+                ]
+            ),
         """))
     }
 
@@ -2195,6 +2213,443 @@ struct ProjectWriterBuildableFoldersTests {
             let output = writer.generate(project: project)
             #expect(!output.contains(",,"), "Double comma found in config: deps=\(config.deps.count), deployment=\(config.deployment ?? "nil")")
         }
+    }
+}
+
+// MARK: - ProjectWriter xcconfig Tests
+
+@Suite("ProjectWriter xcconfig")
+struct ProjectWriterXcconfigTests {
+    private func makeProject() -> TuistProject {
+        TuistProject(
+            name: "MyProject",
+            path: "/path/to/project",
+            targets: [
+                TuistTarget(
+                    name: "MyTarget",
+                    product: .staticFramework,
+                    bundleId: "com.example.MyTarget",
+                    sourcesPath: "Sources/MyTarget",
+                    dependencies: [],
+                    destinations: ".iOS",
+                    deploymentTargets: nil,
+                    packageName: "MyProject"
+                )
+            ]
+        )
+    }
+
+    @Test("omits configurations when no xcconfig is given")
+    func noXcconfigOmitsConfigurations() {
+        let output = ProjectWriter().generate(project: makeProject())
+
+        #expect(!output.contains("configurations:"))
+        #expect(!output.contains("xcconfig"))
+    }
+
+    @Test("applies a relative xcconfig to Debug and Release via relativeToRoot")
+    func relativePathUsesRelativeToRoot() {
+        let writer = ProjectWriter(xcconfigPath: "Config/Packages.xcconfig")
+
+        let output = writer.generate(project: makeProject())
+
+        #expect(output.contains("""
+            settings: .settings(
+                configurations: [
+                    .debug(name: .debug, xcconfig: .relativeToRoot("Config/Packages.xcconfig")),
+                    .release(name: .release, xcconfig: .relativeToRoot("Config/Packages.xcconfig"))
+                ]
+            ),
+        """))
+    }
+
+    @Test("emits an absolute xcconfig path as a plain path literal")
+    func absolutePathIsEmittedVerbatim() {
+        let writer = ProjectWriter(xcconfigPath: "/Users/someone/Config/Packages.xcconfig")
+
+        let output = writer.generate(project: makeProject())
+
+        #expect(output.contains(".debug(name: .debug, xcconfig: \"/Users/someone/Config/Packages.xcconfig\")"))
+        #expect(output.contains(".release(name: .release, xcconfig: \"/Users/someone/Config/Packages.xcconfig\")"))
+        #expect(!output.contains(".relativeToRoot"))
+    }
+
+    @Test("combines xcconfig configurations with buildable folders base settings")
+    func combinesWithBuildableFolders() {
+        let writer = ProjectWriter(useBuildableFolders: true, xcconfigPath: "Config/Packages.xcconfig")
+
+        let output = writer.generate(project: makeProject())
+
+        #expect(output.contains("""
+            settings: .settings(
+                base: [
+                    "EXCLUDED_SOURCE_FILE_NAMES": ".*"
+                ],
+                configurations: [
+                    .debug(name: .debug, xcconfig: .relativeToRoot("Config/Packages.xcconfig")),
+                    .release(name: .release, xcconfig: .relativeToRoot("Config/Packages.xcconfig"))
+                ]
+            ),
+        """))
+        #expect(!output.contains(",,"))
+    }
+
+    @Test("project settings precede the targets list")
+    func settingsPrecedeTargets() {
+        let writer = ProjectWriter(xcconfigPath: "Config/Packages.xcconfig")
+
+        let output = writer.generate(project: makeProject())
+
+        let settingsIndex = output.range(of: "settings: .settings(")
+        let targetsIndex = output.range(of: "targets: [")
+        #expect(settingsIndex != nil)
+        #expect(targetsIndex != nil)
+        #expect(settingsIndex!.lowerBound < targetsIndex!.lowerBound)
+    }
+}
+
+// MARK: - BuildSetting Tests
+
+@Suite("BuildSetting")
+struct BuildSettingTests {
+    @Test("parses a plain assignment")
+    func parsesPlainAssignment() throws {
+        let setting = try BuildSetting.parse("SWIFT_STRICT_CONCURRENCY=complete")
+
+        #expect(setting.key == "SWIFT_STRICT_CONCURRENCY")
+        #expect(setting.value == "complete")
+    }
+
+    @Test("keeps a condition's own equals sign in the key")
+    func keepsConditionInKey() throws {
+        let setting = try BuildSetting.parse("EXCLUDED_ARCHS[sdk=iphonesimulator*]=x86_64")
+
+        #expect(setting.key == "EXCLUDED_ARCHS[sdk=iphonesimulator*]")
+        #expect(setting.value == "x86_64")
+    }
+
+    @Test("keeps equals signs that appear in the value")
+    func keepsEqualsInValue() throws {
+        let setting = try BuildSetting.parse("OTHER_SWIFT_FLAGS=-Xfrontend -warn-long-function-bodies=100")
+
+        #expect(setting.key == "OTHER_SWIFT_FLAGS")
+        #expect(setting.value == "-Xfrontend -warn-long-function-bodies=100")
+    }
+
+    @Test("accepts an empty value")
+    func acceptsEmptyValue() throws {
+        let setting = try BuildSetting.parse("EXCLUDED_ARCHS=")
+
+        #expect(setting.key == "EXCLUDED_ARCHS")
+        #expect(setting.value == "")
+    }
+
+    @Test("rejects an argument without an assignment")
+    func rejectsMissingAssignment() {
+        #expect(throws: BuildSetting.ParseError.notAnAssignment("--verbse")) {
+            try BuildSetting.parse("--verbse")
+        }
+    }
+
+    @Test("rejects an empty name")
+    func rejectsEmptyName() {
+        #expect(throws: BuildSetting.ParseError.invalidName("")) {
+            try BuildSetting.parse("=x86_64")
+        }
+    }
+
+    @Test("rejects a name with a space")
+    func rejectsNameWithSpace() {
+        #expect(throws: BuildSetting.ParseError.invalidName("EXCLUDED ARCHS")) {
+            try BuildSetting.parse("EXCLUDED ARCHS=x86_64")
+        }
+    }
+
+    @Test("parses a list of arguments")
+    func parsesList() throws {
+        let settings = try BuildSetting.parse(["A=1", "B=2"])
+
+        #expect(settings == [BuildSetting(key: "A", value: "1"), BuildSetting(key: "B", value: "2")])
+    }
+}
+
+// MARK: - ProjectWriter Build Settings Tests
+
+@Suite("ProjectWriter Build Settings")
+struct ProjectWriterBuildSettingsTests {
+    private func makeProject() -> TuistProject {
+        TuistProject(
+            name: "MyProject",
+            path: "/path/to/project",
+            targets: [
+                TuistTarget(
+                    name: "MyTarget",
+                    product: .staticFramework,
+                    bundleId: "com.example.MyTarget",
+                    sourcesPath: "Sources/MyTarget",
+                    dependencies: [],
+                    destinations: ".iOS",
+                    deploymentTargets: nil,
+                    packageName: "MyProject"
+                )
+            ]
+        )
+    }
+
+    @Test("emits a build setting in both the project and target base settings")
+    func emitsAtBothLevels() {
+        let writer = ProjectWriter(
+            buildSettings: [BuildSetting(key: "EXCLUDED_ARCHS[sdk=iphonesimulator*]", value: "x86_64")]
+        )
+
+        let output = writer.generate(project: makeProject())
+
+        #expect(output.contains("""
+            settings: .settings(
+                base: [
+                    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": "x86_64"
+                ]
+            ),
+        """))
+        #expect(output.components(separatedBy: "\"EXCLUDED_ARCHS[sdk=iphonesimulator*]\": \"x86_64\"").count - 1 == 2)
+    }
+
+    @Test("a build setting replaces the generator's own value for the same key")
+    func overridesGeneratorDefault() {
+        let writer = ProjectWriter(
+            buildSettings: [BuildSetting(key: "STRING_CATALOG_GENERATE_SYMBOLS", value: "NO")]
+        )
+
+        let output = writer.generate(project: makeProject())
+
+        #expect(!output.contains("\"STRING_CATALOG_GENERATE_SYMBOLS\": \"YES\""))
+        // Once at the project level, once in the single target — never twice in one dictionary,
+        // which would trap at runtime on a duplicate key.
+        #expect(output.components(separatedBy: "STRING_CATALOG_GENERATE_SYMBOLS").count - 1 == 2)
+    }
+
+    @Test("later occurrences of a key win")
+    func lastAssignmentWins() {
+        let writer = ProjectWriter(
+            buildSettings: [
+                BuildSetting(key: "SWIFT_VERSION", value: "5.9"),
+                BuildSetting(key: "SWIFT_VERSION", value: "6.0")
+            ]
+        )
+
+        let output = writer.generate(project: makeProject())
+
+        #expect(output.contains("\"SWIFT_VERSION\": \"6.0\""))
+        #expect(!output.contains("\"SWIFT_VERSION\": \"5.9\""))
+        #expect(output.components(separatedBy: "SWIFT_VERSION").count - 1 == 2)
+    }
+
+    @Test("escapes quotes and backslashes in values")
+    func escapesValues() {
+        let writer = ProjectWriter(
+            buildSettings: [BuildSetting(key: "OTHER_CFLAGS", value: "-DGREETING=\"hi\\there\"")]
+        )
+
+        let output = writer.generate(project: makeProject())
+
+        #expect(output.contains("\"OTHER_CFLAGS\": \"-DGREETING=\\\"hi\\\\there\\\"\""))
+    }
+
+    @Test("merges with buildable folders and xcconfig without double commas")
+    func mergesWithOtherProjectSettings() {
+        let writer = ProjectWriter(
+            useBuildableFolders: true,
+            xcconfigPath: "Config/Packages.xcconfig",
+            buildSettings: [BuildSetting(key: "EXCLUDED_ARCHS[sdk=iphonesimulator*]", value: "x86_64")]
+        )
+
+        let output = writer.generate(project: makeProject())
+
+        #expect(output.contains("""
+            settings: .settings(
+                base: [
+                    "EXCLUDED_SOURCE_FILE_NAMES": ".*",
+                    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": "x86_64"
+                ],
+                configurations: [
+                    .debug(name: .debug, xcconfig: .relativeToRoot("Config/Packages.xcconfig")),
+                    .release(name: .release, xcconfig: .relativeToRoot("Config/Packages.xcconfig"))
+                ]
+            ),
+        """))
+        #expect(!output.contains(",,"))
+    }
+
+    @Test("omits project settings when no options are given")
+    func noSettingsOmitsProjectBlock() {
+        let output = ProjectWriter().generate(project: makeProject())
+
+        #expect(!output.contains("settings: .settings(\n"))
+    }
+}
+
+// MARK: - Generation Stamp Tests
+
+@Suite("GenerationStamp")
+struct GenerationStampTests {
+    private func makeCommand(
+        bundleIdPrefix: String = "com.example",
+        productType: String = "staticFramework",
+        platformFilter: Set<SupportedPlatform>? = nil,
+        useBuildableFolders: Bool = false,
+        xcconfigPath: String? = nil,
+        buildSettings: [BuildSetting] = []
+    ) -> ConvertCommand {
+        ConvertCommand(
+            rootDirectory: "/path/to/root",
+            bundleIdPrefix: bundleIdPrefix,
+            productType: productType,
+            tuistDir: nil,
+            dryRun: false,
+            verbose: false,
+            platformFilter: platformFilter,
+            useBuildableFolders: useBuildableFolders,
+            xcconfigPath: xcconfigPath,
+            buildSettings: buildSettings
+        )
+    }
+
+    @Test("identical options produce an identical stamp")
+    func stableForIdenticalOptions() {
+        #expect(makeCommand().generationStamp == makeCommand().generationStamp)
+    }
+
+    @Test("options that shape generated output change the stamp", arguments: [
+        "bundleIdPrefix", "productType", "platforms", "buildableFolders", "xcconfig", "settings"
+    ])
+    func changesWithEachOption(option: String) {
+        let baseline = makeCommand().generationStamp
+
+        let changed: String
+        switch option {
+        case "bundleIdPrefix": changed = makeCommand(bundleIdPrefix: "com.other").generationStamp
+        case "productType": changed = makeCommand(productType: "framework").generationStamp
+        case "platforms": changed = makeCommand(platformFilter: [.iOS]).generationStamp
+        case "buildableFolders": changed = makeCommand(useBuildableFolders: true).generationStamp
+        case "xcconfig": changed = makeCommand(xcconfigPath: "Config/Packages.xcconfig").generationStamp
+        default: changed = makeCommand(buildSettings: [BuildSetting(key: "A", value: "1")]).generationStamp
+        }
+
+        #expect(changed != baseline, "Stamp did not change for \(option)")
+    }
+
+    @Test("a changed build setting value changes the stamp")
+    func changesWithSettingValue() {
+        let one = makeCommand(buildSettings: [BuildSetting(key: "A", value: "1")]).generationStamp
+        let two = makeCommand(buildSettings: [BuildSetting(key: "A", value: "2")]).generationStamp
+
+        #expect(one != two)
+    }
+
+    @Test("platform filter order does not change the stamp")
+    func platformOrderIndependent() {
+        let one = makeCommand(platformFilter: [.iOS, .macOS]).generationStamp
+        let two = makeCommand(platformFilter: [.macOS, .iOS]).generationStamp
+
+        #expect(one == two)
+    }
+}
+
+// MARK: - Generation Stamp Cache Tests
+
+@Suite("GenerationStamp Cache")
+struct GenerationStampCacheTests {
+    /// Temp dir holding a Package.swift and a cache file written after it, so the cache is valid.
+    private func makeCachedPackage(stamp: String?) throws -> (dir: URL, packagePath: URL, cachePath: URL) {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GenerationStampTest-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let packagePath = tempDir.appendingPathComponent("Package.swift")
+        try "// Package".write(to: packagePath, atomically: true, encoding: .utf8)
+
+        Thread.sleep(forTimeInterval: 0.1)
+
+        let stampField = stamp.map { "\"generation_options\":\"\($0)\"," } ?? ""
+        let cachePath = tempDir.appendingPathComponent(PackageScanner.cacheFileName)
+        let cacheContent = """
+        {"tool_version":"\(toolVersion)",\(stampField)"package_description":{"name":"CachedPackage","path":"/cached","products":[],"targets":[]}}
+        """
+        try cacheContent.write(to: cachePath, atomically: true, encoding: .utf8)
+
+        return (tempDir, packagePath, cachePath)
+    }
+
+    @Test("a stale stamp does not invalidate the cached description")
+    func staleStampKeepsDescription() throws {
+        let fixture = try makeCachedPackage(stamp: "old-options")
+        defer { try? FileManager.default.removeItem(at: fixture.dir) }
+
+        let scanner = PackageScanner(rootDirectory: fixture.dir, generationStamp: "new-options")
+        let cached = scanner.loadCachedDescription(at: fixture.packagePath)
+
+        #expect(cached?.name == "CachedPackage")
+    }
+
+    @Test("a stale stamp rewrites the cache file so Project.swift is due for regeneration")
+    func staleStampRestampsCache() async throws {
+        let fixture = try makeCachedPackage(stamp: "old-options")
+        defer { try? FileManager.default.removeItem(at: fixture.dir) }
+
+        // A Project.swift generated before the options changed
+        let projectPath = fixture.dir.appendingPathComponent("Project.swift")
+        try "// stale".write(to: projectPath, atomically: true, encoding: .utf8)
+
+        let scanner = PackageScanner(rootDirectory: fixture.dir, generationStamp: "new-options")
+        let description = try await scanner.loadPackageDescription(at: fixture.packagePath)
+
+        // Served from cache, so no `swift package describe` ran
+        #expect(description.name == "CachedPackage")
+
+        let decoded = try JSONDecoder().decode(
+            CachedPackageDescription.self,
+            from: Data(contentsOf: fixture.cachePath)
+        )
+        #expect(decoded.generationOptions == "new-options")
+
+        let command = ConvertCommand(
+            rootDirectory: fixture.dir.path,
+            bundleIdPrefix: "com.example",
+            productType: "staticFramework",
+            tuistDir: nil,
+            dryRun: false,
+            verbose: false
+        )
+        #expect(command.needsRegeneration(packagePath: fixture.packagePath))
+    }
+
+    @Test("a matching stamp leaves the cache file untouched")
+    func matchingStampLeavesCacheAlone() async throws {
+        let fixture = try makeCachedPackage(stamp: "same-options")
+        defer { try? FileManager.default.removeItem(at: fixture.dir) }
+
+        let before = try FileManager.default.attributesOfItem(atPath: fixture.cachePath.path)[.modificationDate] as? Date
+
+        let scanner = PackageScanner(rootDirectory: fixture.dir, generationStamp: "same-options")
+        _ = try await scanner.loadPackageDescription(at: fixture.packagePath)
+
+        let after = try FileManager.default.attributesOfItem(atPath: fixture.cachePath.path)[.modificationDate] as? Date
+        #expect(before == after)
+    }
+
+    @Test("a cache file predating stamping is restamped")
+    func legacyCacheIsRestamped() async throws {
+        let fixture = try makeCachedPackage(stamp: nil)
+        defer { try? FileManager.default.removeItem(at: fixture.dir) }
+
+        let scanner = PackageScanner(rootDirectory: fixture.dir, generationStamp: "current-options")
+        _ = try await scanner.loadPackageDescription(at: fixture.packagePath)
+
+        let decoded = try JSONDecoder().decode(
+            CachedPackageDescription.self,
+            from: Data(contentsOf: fixture.cachePath)
+        )
+        #expect(decoded.generationOptions == "current-options")
     }
 }
 
