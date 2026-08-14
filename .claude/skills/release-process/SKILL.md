@@ -1,6 +1,6 @@
 ---
 name: release-process
-description: How to cut a release of PackageToTuistProject — version bump, tagging, and the GitHub Actions release workflow. Use this whenever the user wants to ship, release, tag, publish, or cut a new version of this tool, or asks how releases work for this project. Trigger on phrases like "release 0.0.8", "ship a new version", "cut a release", "tag X.Y.Z", or "publish to GitHub releases". Also use when the user asks why caches aren't invalidating between versions or how the artifact bundle is built.
+description: How to cut a release of PackageToTuistProject — version bump, tagging, prereleases from an unmerged branch, and the GitHub Actions release workflow. Use this whenever the user wants to ship, release, tag, publish, or cut a new version of this tool, or asks how releases work for this project. Trigger on phrases like "release 0.0.8", "ship a new version", "cut a release", "tag X.Y.Z", "publish to GitHub releases", "beta build", "prerelease", or "release from this branch without merging". Also use when the user asks why caches aren't invalidating between versions, how the artifact bundle is built, or how to install a specific version through mise.
 ---
 
 # Release process
@@ -13,6 +13,8 @@ Each release publishes two assets to a GitHub release tagged `X.Y.Z` (no `v` pre
 - `PackageToTuistProject.artifactbundle.zip` — SwiftPM/Tuist artifact bundle (this is what downstream `package.swift` consumers point at)
 
 Both are built by `.github/workflows/release.yml`, which fires on `release: created`. There is no manual build step — tagging a release is the trigger.
+
+The same workflow also runs on `workflow_dispatch`, which is how a prerelease is published from an unmerged branch. See "Prerelease from a branch" below.
 
 ## Why the toolVersion constant matters
 
@@ -77,7 +79,42 @@ The output should list both assets:
 
 If either is missing, check `gh run list --workflow release.yml` for a failed run.
 
+## Prerelease from a branch
+
+To hand out a build of work that is not on `main` yet — trying a change in a consuming repo, sharing a fix before review lands — publish a semver prerelease from the branch:
+
+```
+git push origin my-branch
+gh workflow run release.yml --ref my-branch -f version=0.2.0-beta.1
+gh run watch
+```
+
+The workflow builds the branch, tags the exact commit it built, and creates a GitHub prerelease carrying the same two assets a stable release does. Nothing on `main` moves and no `toolVersion` commit is needed — CI injects the version, so the binary reports `0.2.0-beta.1`.
+
+Version format: any semver prerelease, i.e. anything with a `-` suffix — `0.2.0-beta.1`, `0.2.0-rc.1`, `0.2.0-fix-resources.1`. A dispatched run refuses a stable version like `0.2.0`, since a branch build must never claim to be a full release.
+
+**Increment the suffix for every build you hand out.** Re-dispatching an existing version replaces its assets, but anyone who already installed that version keeps the old binary: mise caches by version, and the tool's own `.package-description.json` caches are keyed on `toolVersion`, so a same-named rebuild is invisible on both sides.
+
+The GitHub UI path works too: create a release from the branch and tick "Set as a pre-release". `release: created` fires for prereleases as well.
+
+### Installing a prerelease
+
+mise's `github` backend excludes prereleases from `latest` and from `mise ls-remote`, so nobody picks one up by accident. Pin the exact version to get it:
+
+```toml
+[tools]
+"github:nicorichard/PackageToTuistProject" = "0.2.0-beta.1"
+```
+
+Then `mise install`. To go back, set the version to the stable one and run `mise install` again.
+
+### After the branch merges
+
+Prereleases are throwaway. Cut the stable release from `main` as usual — the prerelease tags stay in place as a record and can be deleted with `gh release delete X.Y.Z-beta.N --cleanup-tag`. Consumers pinned to a prerelease keep working until they move to the stable version.
+
 ## Troubleshooting
+
+**A dispatched run failed immediately at "Resolve version".** The version passed was not a prerelease. Add a suffix (`0.2.0-beta.1`) or, if a stable release was the intent, cut it from `main` with `gh release create`.
 
 **Workflow didn't run.** It triggers on `release: created`, not on tag push. If you created a tag with `git tag X.Y.Z && git push --tags` and stopped, no release exists yet. Run `gh release create X.Y.Z --generate-notes` to create the release from the existing tag.
 

@@ -3,6 +3,12 @@ name: Release
 on:
   release:
     types: [created]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Prerelease version to publish from the selected branch, e.g. 0.2.0-beta.1"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -15,9 +21,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Get version from tag
+      - name: Resolve version
         id: version
-        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            # A dispatched run builds whatever branch was selected, so it may only publish a
+            # semver prerelease. Stable versions come from a release tag, which is cut on main.
+            case "${INPUT_VERSION}" in
+              *-*) ;;
+              *)
+                echo "::error::'${INPUT_VERSION}' is not a prerelease version. Dispatched builds publish prereleases such as 0.2.0-beta.1; cut a release tag for a stable version."
+                exit 1
+                ;;
+            esac
+            echo "VERSION=${INPUT_VERSION}" >> $GITHUB_OUTPUT
+          else
+            echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+          fi
 
       - name: Inject version into source
         run: |
@@ -59,6 +81,25 @@ jobs:
         run: |
           cd .build/release
           tar -czvf PackageToTuistProject-${{ steps.version.outputs.VERSION }}-macos-arm64.tar.gz PackageToTuistProject
+
+      - name: Create prerelease
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.VERSION }}
+        run: |
+          # Tagging the exact commit that was built, rather than the branch, keeps the
+          # release pinned if the branch moves on. Re-running for an existing version
+          # refreshes its assets instead of failing.
+          if gh release view "${VERSION}" >/dev/null 2>&1; then
+            echo "Release ${VERSION} already exists, replacing its assets"
+          else
+            gh release create "${VERSION}" \
+              --target "${GITHUB_SHA}" \
+              --prerelease \
+              --title "${VERSION}" \
+              --notes "Prerelease built from \`${GITHUB_REF_NAME}\` at ${GITHUB_SHA}."
+          fi
 
       - name: Upload release assets
         env:

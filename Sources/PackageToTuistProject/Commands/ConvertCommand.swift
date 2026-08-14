@@ -81,6 +81,8 @@ struct ConvertCommand {
     let platformFilter: Set<SupportedPlatform>?
     let strictDeps: Bool
     let useBuildableFolders: Bool
+    let xcconfigPath: String?
+    let buildSettings: [BuildSetting]
 
     /// Maximum number of concurrent package loads
     private let maxConcurrentLoads = 8
@@ -95,7 +97,9 @@ struct ConvertCommand {
         force: Bool = false,
         platformFilter: Set<SupportedPlatform>? = nil,
         strictDeps: Bool = false,
-        useBuildableFolders: Bool = false
+        useBuildableFolders: Bool = false,
+        xcconfigPath: String? = nil,
+        buildSettings: [BuildSetting] = []
     ) {
         self.rootDirectory = rootDirectory
         self.bundleIdPrefix = bundleIdPrefix
@@ -107,6 +111,25 @@ struct ConvertCommand {
         self.platformFilter = platformFilter
         self.strictDeps = strictDeps
         self.useBuildableFolders = useBuildableFolders
+        self.xcconfigPath = xcconfigPath
+        self.buildSettings = buildSettings
+    }
+
+    /// Fingerprint of the options that shape generated output, stamped into each package's
+    /// cache file. When it changes, the cache is rewritten and every Project.swift written
+    /// under the old options becomes older than its cache, which marks it for regeneration.
+    var generationStamp: String {
+        let platforms = platformFilter.map { Set($0.map(\.rawValue)).sorted().joined(separator: ",") } ?? "all"
+        let settings = buildSettings.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+
+        return [
+            "bundleIdPrefix=\(bundleIdPrefix)",
+            "productType=\(productType)",
+            "platforms=\(platforms)",
+            "buildableFolders=\(useBuildableFolders)",
+            "xcconfig=\(xcconfigPath ?? "")",
+            "settings=\(settings)"
+        ].joined(separator: ";")
     }
 
     /// Check if a single package needs regeneration.
@@ -139,7 +162,7 @@ struct ConvertCommand {
         // Step 1: Discover packages
         print("[Step 1/3] Discovering packages in: \(rootURL.path)")
 
-        let scanner = PackageScanner(rootDirectory: rootURL, verbose: verbose)
+        let scanner = PackageScanner(rootDirectory: rootURL, verbose: verbose, generationStamp: generationStamp)
         let packagePaths = try scanner.findPackages()
 
         if packagePaths.isEmpty {
@@ -305,7 +328,11 @@ struct ConvertCommand {
             verbose: verbose,
             platformFilter: platformFilter
         )
-        let projectWriter = ProjectWriter(useBuildableFolders: useBuildableFolders)
+        let projectWriter = ProjectWriter(
+            useBuildableFolders: useBuildableFolders,
+            xcconfigPath: xcconfigPath,
+            buildSettings: buildSettings
+        )
         let allDescriptionsByPath = Dictionary(
             uniqueKeysWithValues: allDescriptions.map { ($0.key.path, $0.value) }
         )

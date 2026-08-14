@@ -21,24 +21,27 @@ struct ProjectWriter {
     /// When true, emit Tuist `buildableFolders` instead of `sources`/`resources` globs.
     private let useBuildableFolders: Bool
 
-    init(useBuildableFolders: Bool = false) {
+    /// xcconfig applied to every generated project's Debug and Release configurations.
+    /// Relative paths are resolved against the Tuist root.
+    private let xcconfigPath: String?
+
+    /// Build settings given on the command line, applied to every generated project
+    private let buildSettings: [BuildSetting]
+
+    init(
+        useBuildableFolders: Bool = false,
+        xcconfigPath: String? = nil,
+        buildSettings: [BuildSetting] = []
+    ) {
         self.useBuildableFolders = useBuildableFolders
+        self.xcconfigPath = xcconfigPath
+        self.buildSettings = buildSettings
     }
 
     /// Generate Project.swift content for a Tuist project
     func generate(project: TuistProject) -> String {
         let targetCodes = project.targets.map { generateTarget($0) }
-
-        // In buildable folders mode, exclude dotfiles at the project level so the
-        // setting also applies to Tuist-generated resource bundle targets.
-        let projectSettingsBlock = useBuildableFolders
-            ? """
-                settings: .settings(base: [
-                    "EXCLUDED_SOURCE_FILE_NAMES": ".*"
-                ]),
-
-            """
-            : ""
+        let projectSettingsBlock = generateProjectSettings()
 
         return """
         // swiftlint:disable:this file_name
@@ -63,6 +66,93 @@ struct ProjectWriter {
         // swiftlint:enable all
 
         """
+    }
+
+    /// Generate the project-level `settings:` argument, including the trailing comma and
+    /// blank line that separate it from `targets:`. Returns "" when there is nothing to emit.
+    private func generateProjectSettings() -> String {
+        var arguments: [LabeledArg] = []
+
+        // Excluding dotfiles at the project level also covers the resource bundle targets
+        // Tuist synthesizes, which have no manifest entry of their own — as do command-line
+        // build settings, which is why they are emitted here as well as on each target.
+        var basePairs: [SettingPair] = useBuildableFolders
+            ? [SettingPair(key: "EXCLUDED_SOURCE_FILE_NAMES", value: "\".*\"")]
+            : []
+        basePairs = applyBuildSettings(to: basePairs)
+
+        if !basePairs.isEmpty {
+            arguments.append(.init(label: "base", value: """
+                [
+                    \(indented: dictionaryEntries(basePairs))
+                ]
+                """))
+        }
+
+        if let xcconfigPath {
+            let path = xcconfigPathCode(xcconfigPath)
+            arguments.append(.init(label: "configurations", value: """
+                [
+                    .debug(name: .debug, xcconfig: \(path)),
+                    .release(name: .release, xcconfig: \(path))
+                ]
+                """))
+        }
+
+        guard !arguments.isEmpty else { return "" }
+
+        let argumentsCode = arguments.formatted(indent: "        ")
+        return """
+                settings: .settings(
+            \(argumentsCode)
+                ),
+
+            """
+    }
+
+    /// Render an xcconfig path as ProjectDescription `Path` code.
+    ///
+    /// Relative paths use `.relativeToRoot`, which resolves against the directory holding
+    /// `Tuist.swift`, so a single path works from every generated project no matter how
+    /// deeply it is nested.
+    private func xcconfigPathCode(_ path: String) -> String {
+        path.hasPrefix("/") ? "\"\(path)\"" : ".relativeToRoot(\"\(path)\")"
+    }
+
+    /// One entry of a Tuist `SettingsDictionary` literal: a setting name and its generated
+    /// Swift value, which may be a string or an array literal.
+    private struct SettingPair {
+        let key: String
+        let value: String
+    }
+
+    /// Overlay the command-line build settings, replacing generated values for keys they
+    /// name. Replacing rather than appending matters: a Swift dictionary literal traps at
+    /// runtime on a duplicate key.
+    private func applyBuildSettings(to pairs: [SettingPair]) -> [SettingPair] {
+        var merged = pairs
+
+        for setting in buildSettings {
+            let pair = SettingPair(key: setting.key, value: quoted(setting.value))
+            if let existing = merged.firstIndex(where: { $0.key == setting.key }) {
+                merged[existing] = pair
+            } else {
+                merged.append(pair)
+            }
+        }
+
+        return merged
+    }
+
+    private func dictionaryEntries(_ pairs: [SettingPair]) -> String {
+        pairs.map { "\"\($0.key)\": \($0.value)" }.joined(separator: ",\n")
+    }
+
+    private func quoted(_ value: String) -> String {
+        let escaped = value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
     }
 
     private func generateTarget(_ target: TuistTarget) -> String {
@@ -101,23 +191,25 @@ struct ProjectWriter {
         // Add settings with -package-name flag for package access level support
         // and STRING_CATALOG_GENERATE_SYMBOLS which is the default for Swift packages
         let swiftFlags = generateSwiftFlags(packageName: target.packageName, swiftSettings: target.swiftSettings)
-        var settingsPairs: [String] = [
-            "\"OTHER_SWIFT_FLAGS\": \(swiftFlags)",
-            "\"STRING_CATALOG_GENERATE_SYMBOLS\": \"YES\"",
-            "\"SWIFT_PACKAGE_NAME\": \"\(target.packageName)\"",
-            "\"SWIFT_ACTIVE_COMPILATION_CONDITIONS\": \"$(inherited) SWIFT_PACKAGE\"",
-            "\"ENABLE_TESTING_SEARCH_PATHS\": \"YES\""
+        var settingsPairs: [SettingPair] = [
+            SettingPair(key: "OTHER_SWIFT_FLAGS", value: swiftFlags),
+            SettingPair(key: "STRING_CATALOG_GENERATE_SYMBOLS", value: "\"YES\""),
+            SettingPair(key: "SWIFT_PACKAGE_NAME", value: "\"\(target.packageName)\""),
+            SettingPair(key: "SWIFT_ACTIVE_COMPILATION_CONDITIONS", value: "\"$(inherited) SWIFT_PACKAGE\""),
+            SettingPair(key: "ENABLE_TESTING_SEARCH_PATHS", value: "\"YES\"")
         ]
 
         if let swiftVersion = target.swiftVersion {
-            settingsPairs.append("\"SWIFT_VERSION\": \"\(swiftVersion)\"")
+            settingsPairs.append(SettingPair(key: "SWIFT_VERSION", value: "\"\(swiftVersion)\""))
         }
 
         // Add -ObjC linker flag for test targets to ensure Objective-C categories are loaded
         if target.product == .unitTests {
-            settingsPairs.append("\"OTHER_LDFLAGS\": [\"-ObjC\"]")
+            settingsPairs.append(SettingPair(key: "OTHER_LDFLAGS", value: "[\"-ObjC\"]"))
         }
-        let settingsCode = settingsPairs.joined(separator: ",\n")
+
+        // Applied last so a command-line setting wins over the generated value for its key
+        let settingsCode = dictionaryEntries(applyBuildSettings(to: settingsPairs))
         arguments.append(.init(label: "settings", value: """
             .settings(base: [
                 \(indented: settingsCode)
